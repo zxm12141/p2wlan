@@ -266,6 +266,7 @@ impl Daemon {
                     "diagnostics bind failed during startup".to_string(),
                 ));
             }
+        }
 
         // Detect ambient proxy / TUN-capture environments before any STUN
         // or relay traffic.  A proxied egress makes the observed public
@@ -555,22 +556,21 @@ impl Daemon {
                 ),
             )
             .await;
-            if tun.is_some() {
-                let speed_test_virtual_ip = self.config.network.virtual_ip.clone();
-                let speed_test_shutdown_rx = self.shutdown_rx.clone();
-                self.task_manager
-                    .spawn("speed-test", false, async move {
-                        if let Err(err) = run_speedtest_server_with_retry(
-                            speed_test_virtual_ip,
-                            speed_test_shutdown_rx,
-                        )
-                        .await
-                        {
-                            warn!("Speed-test endpoint stopped: {err}");
-                        }
-                    })
-                    .await;
-            }
+        if tun.is_some() {
+            let speed_test_virtual_ip = self.config.network.virtual_ip.clone();
+            let speed_test_shutdown_rx = self.shutdown_rx.clone();
+            self.task_manager
+                .spawn("speed-test", false, async move {
+                    if let Err(err) = run_speedtest_server_with_retry(
+                        speed_test_virtual_ip,
+                        speed_test_shutdown_rx,
+                    )
+                    .await
+                    {
+                        warn!("Speed-test endpoint stopped: {err}");
+                    }
+                })
+                .await;
         }
         #[cfg(target_env = "ohos")]
         let (tun_worker_ready_tx, tun_worker_ready_rx) = tokio::sync::oneshot::channel();
