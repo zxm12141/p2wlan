@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import '../api/diagnostics_api.dart';
 import '../daemon/daemon_controller.dart';
 import '../daemon/diagnostics_auth.dart';
+import '../daemon/windows_process.dart';
 import '../models/diagnostics_models.dart';
 import 'parallel_rooms.dart';
 import 'room_api.dart';
@@ -36,7 +39,39 @@ class DesktopRoomRuntime implements RoomRuntime, RoomControlStatus {
       : await readRoomDiagnosticsAuthToken(plan.profileId) != null;
 
   @override
-  Future<bool> exists() => _daemon.hasRoomRuntime();
+  Future<bool> exists() async {
+    // The diagnostics endpoint is authoritative about the running daemon: it
+    // reports its own process id, and that report is readable without
+    // elevated rights.  A process-table scan is only the fallback, because
+    // reading the command line of a daemon started by an elevated task fails
+    // for a non-elevated GUI, which made every room look unavailable.
+    final reported = await _runtimeFromDiagnostics();
+    if (reported != null) return reported;
+    return _daemon.hasRoomRuntime();
+  }
+
+  /// Whether a daemon for this room is alive according to the diagnostics
+  /// endpoint.  Returns null when the endpoint cannot answer, so the caller
+  /// can fall back to a process scan.
+  Future<bool?> _runtimeFromDiagnostics() async {
+    final url = plan.settings.diagnosticsUrl;
+    if (url.isEmpty) return null;
+    try {
+      final snapshot = await _api.fetchStatus(url);
+      final pid = snapshot.processId;
+      if (pid == null) return false;
+      if (Platform.isWindows) {
+        final name = queryWindowsProcess(pid).processName;
+        if (name == null ||
+            name.toLowerCase() != '${DaemonController.daemonBinaryName}.exe') {
+          return false;
+        }
+      }
+      return true;
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   Future<DaemonCommandResult> start() async {
