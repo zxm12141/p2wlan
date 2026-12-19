@@ -234,7 +234,9 @@ void main() {
             authToken: fixtures.token('a'),
             controlServer: 'https://control.example',
           ),
-          fixtures.room(2),
+          // room(1) is the fixture whose CIDR contains the status virtualIp
+          // (10.21.1.2), so status() reaches the route-verification branch.
+          fixtures.room(1),
         );
 
     setUp(() {
