@@ -184,7 +184,7 @@ class DesktopRoomRuntime implements RoomRuntime, RoomControlStatus {
       final degraded = !routes.healthy && !hardFault;
       _recordRouteVerification(
         url: url,
-        elapsed: started.elapsed,
+        elapsed: DateTime.now().difference(started),
         outcome: hardFault ? 'route_fault' : degraded ? 'degraded' : 'healthy',
         state: states.isEmpty ? 'unknown' : states.join(','),
         reasonCode: hardFault
@@ -200,7 +200,7 @@ class DesktopRoomRuntime implements RoomRuntime, RoomControlStatus {
       if (error is RoomException) rethrow;
       _recordRouteVerification(
         url: url,
-        elapsed: started.elapsed,
+        elapsed: DateTime.now().difference(started),
         outcome: 'probe_failed',
         state: 'unknown',
         reasonCode: _routeReasonCode(error),
