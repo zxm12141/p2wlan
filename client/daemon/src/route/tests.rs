@@ -3,6 +3,44 @@
 // ============================================================
 
 #[cfg(test)]
+mod destination_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn parses_normalized_ipv4_prefixes() {
+        assert_eq!(
+            parse_destination_prefix("10.21.1.0/24").unwrap(),
+            (Ipv4Addr::new(10, 21, 1, 0), 24)
+        );
+        assert_eq!(
+            parse_destination_prefix("0.0.0.0/0").unwrap(),
+            (Ipv4Addr::new(0, 0, 0, 0), 0)
+        );
+        assert_eq!(
+            parse_destination_prefix("10.21.1.2/32").unwrap(),
+            (Ipv4Addr::new(10, 21, 1, 2), 32)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_ipv4_prefixes() {
+        for invalid in ["", "10.21.1.0", "10.21.1.0/", "10.21.1.0/33", "nope/24"] {
+            assert!(
+                parse_destination_prefix(invalid).is_err(),
+                "expected {invalid} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn network_address_maps_to_ip_helper_u32() {
+        // IP Helper stores the IPv4 network address in host-order u32.
+        let (network, _) = parse_destination_prefix("10.21.1.0/24").unwrap();
+        assert_eq!(u32::from(network), 0x0a15_0100);
+    }
+}
+
+#[cfg(test)]
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 mod tests {
     use super::*;

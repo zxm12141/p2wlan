@@ -1,5 +1,132 @@
+/// Parse the normalized `a.b.c.d/prefix` destination prefix used by the
+/// route manager into an IPv4 network address and prefix length.
+#[cfg(any(target_os = "windows", test))]
+fn parse_destination_prefix(value: &str) -> crate::Result<(Ipv4Addr, u8)> {
+    let (address, prefix) = value.split_once('/').ok_or_else(|| {
+        crate::DaemonError::Network(format!("invalid destination prefix: {value}"))
+    })?;
+    let network: Ipv4Addr = address
+        .parse()
+        .map_err(|_| crate::DaemonError::Network(format!("invalid destination prefix: {value}")))?;
+    let prefix: u8 = prefix
+        .parse()
+        .map_err(|_| crate::DaemonError::Network(format!("invalid destination prefix: {value}")))?;
+    if prefix > 32 {
+        return Err(crate::DaemonError::Network(format!(
+            "invalid destination prefix: {value}"
+        )));
+    }
+    Ok((network, prefix))
+}
+
+/// Read the live IPv4 routing table through the Windows IP Helper API and
+/// return every interface alias that owns `destination_prefix`.
+///
+/// This is the fast path used by `/routes/verify`: it queries the forwarding
+/// table in-process instead of spawning a fresh `powershell.exe` for every
+/// request, which used to take 4-15 seconds and repeatedly exceed the
+/// client's 3.5 second read budget.
+#[cfg(target_os = "windows")]
+fn windows_get_route_aliases_native(destination_prefix: &str) -> crate::Result<Vec<String>> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceLuidToNameW, FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let (network, prefix_len) = parse_destination_prefix(destination_prefix)?;
+    let target: u32 = network.into();
+
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let status = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
+    if status != NO_ERROR {
+        return Err(crate::DaemonError::Network(format!(
+            "GetIpForwardTable2 failed for {destination_prefix}: status={status}"
+        )));
+    }
+
+    // IP Helper allocates the table with LocalAlloc; always release it,
+    // including on an interface-name conversion failure.
+    struct TableGuard(*mut MIB_IPFORWARD_TABLE2);
+    impl Drop for TableGuard {
+        fn drop(&mut self) {
+            unsafe { FreeMibTable(self.0 as *const c_void) };
+        }
+    }
+    let _table_guard = TableGuard(table);
+
+    let mut aliases = Vec::new();
+    unsafe {
+        let count = (*table).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), count);
+        for row in rows {
+            if row.DestinationPrefix.Prefix.si_family != AF_INET
+                || row.DestinationPrefix.PrefixLength != prefix_len
+                || row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr != target
+            {
+                continue;
+            }
+            let mut name = [0u16; 256];
+            let result =
+                ConvertInterfaceLuidToNameW(&row.InterfaceLuid, name.as_mut_ptr(), name.len());
+            if result != NO_ERROR {
+                return Err(crate::DaemonError::Network(format!(
+                    "ConvertInterfaceLuidToNameW failed for {destination_prefix}: status={result}"
+                )));
+            }
+            let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            aliases.push(String::from_utf16_lossy(&name[..len]));
+        }
+    }
+    Ok(aliases)
+}
+
+/// Resolved route aliases via IP Helper, falling back to the legacy
+/// `Get-NetRoute` PowerShell query when the native API reports an error.
+/// Both the fallback and its failure are logged with the target prefix and
+/// elapsed time so a silent `Unknown` observation can no longer hide a
+/// failing query.
 #[cfg(target_os = "windows")]
 fn windows_get_route_aliases(destination_prefix: &str) -> crate::Result<Vec<String>> {
+    let started = std::time::Instant::now();
+    match windows_get_route_aliases_native(destination_prefix) {
+        Ok(aliases) => {
+            tracing::debug!(
+                event = "route_alias_native",
+                cidr = destination_prefix,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                count = aliases.len(),
+                "Resolved Windows route aliases with IP Helper"
+            );
+            Ok(aliases)
+        }
+        Err(error) => {
+            warn!(
+                event = "route_alias_fallback",
+                cidr = destination_prefix,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %error,
+                "Native route query failed; falling back to Get-NetRoute"
+            );
+            let fallback_started = std::time::Instant::now();
+            let result = windows_get_route_aliases_powershell(destination_prefix);
+            if let Err(ref fallback_error) = result {
+                warn!(
+                    event = "route_alias_fallback_failed",
+                    cidr = destination_prefix,
+                    elapsed_ms = fallback_started.elapsed().as_millis() as u64,
+                    error = %fallback_error,
+                    "PowerShell route query fallback also failed"
+                );
+            }
+            result
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_get_route_aliases_powershell(destination_prefix: &str) -> crate::Result<Vec<String>> {
     let output = windows_powershell_output(&format!(
         "$ErrorActionPreference = 'SilentlyContinue'; Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '{}' -ErrorAction SilentlyContinue 2>$null | ForEach-Object {{ $_.InterfaceAlias }}; exit 0",
         ps_quote(destination_prefix)

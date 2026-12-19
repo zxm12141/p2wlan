@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import '../api/diagnostics_api.dart';
@@ -120,6 +121,99 @@ class DesktopRoomRuntime implements RoomRuntime, RoomControlStatus {
   Future<DaemonCommandResult> stop() =>
       _daemon.stop(plan.settings.diagnosticsUrl);
 
+  static const _routeVerifyInterval = Duration(seconds: 30);
+  DateTime? _lastRouteVerifiedAt;
+  Future<void>? _routeVerifyInFlight;
+  final List<Map<String, Object?>> _routeVerificationLog = [];
+
+  /// Bounded, structured route-verification observations for diagnostics.
+  /// Each entry records scope, url, outcome, reason code, elapsed and state.
+  List<Map<String, Object?>> get routeVerificationLog =>
+      List.unmodifiable(_routeVerificationLog);
+
+  void _recordRouteVerification({
+    required String url,
+    required Duration elapsed,
+    required String outcome,
+    required String state,
+    String? reasonCode,
+    String? errorType,
+  }) {
+    final entry = <String, Object?>{
+      'scope': 'room',
+      'url': url,
+      'outcome': outcome,
+      'reason_code': reasonCode,
+      'error_type': errorType,
+      'elapsed_ms': elapsed.inMilliseconds,
+      'state': state,
+      'at': DateTime.now().toIso8601String(),
+    };
+    if (_routeVerificationLog.length >= 16) _routeVerificationLog.removeAt(0);
+    _routeVerificationLog.add(entry);
+  }
+
+  String _routeReasonCode(Object error) => switch (error) {
+        TimeoutException() => 'route_verify_timeout',
+        SocketException() => 'route_verify_connection_failed',
+        DiagnosticsApiException() => error.reasonCode ?? 'route_verify_api_error',
+        _ => 'route_verify_unexpected_error',
+      };
+
+  /// Best-effort, throttled route check. `/status` (fast) is the authoritative
+  /// room liveness signal; a slow or unreadable route probe is an observation
+  /// failure and must not hide a live room. Only an explicit `missing` or
+  /// `conflict` route state represents a real routing fault.
+  Future<void> _verifyRoutesBestEffort(String url) async {
+    final last = _lastRouteVerifiedAt;
+    if (last != null && DateTime.now().difference(last) < _routeVerifyInterval) {
+      return;
+    }
+    final inFlight = _routeVerifyInFlight;
+    if (inFlight != null) {
+      await inFlight;
+      return;
+    }
+    final completer = Completer<void>();
+    _routeVerifyInFlight = completer.future;
+    final started = DateTime.now();
+    try {
+      final routes = await _api.verifyRoutes(url);
+      final states = routes.entries.map((entry) => entry.state.toLowerCase()).toList();
+      final hardFault = states.any((state) => state == 'missing' || state == 'conflict');
+      final degraded = !routes.healthy && !hardFault;
+      _recordRouteVerification(
+        url: url,
+        elapsed: started.elapsed,
+        outcome: hardFault ? 'route_fault' : degraded ? 'degraded' : 'healthy',
+        state: states.isEmpty ? 'unknown' : states.join(','),
+        reasonCode: hardFault
+            ? 'route_missing_or_conflict'
+            : degraded
+                ? 'route_unknown'
+                : null,
+      );
+      if (hardFault) {
+        throw const RoomException('房间路由未通过校验');
+      }
+    } catch (error) {
+      if (error is RoomException) rethrow;
+      _recordRouteVerification(
+        url: url,
+        elapsed: started.elapsed,
+        outcome: 'probe_failed',
+        state: 'unknown',
+        reasonCode: _routeReasonCode(error),
+        errorType: error.runtimeType.toString(),
+      );
+      // Unknown / timeout is a degraded observation: keep the live snapshot.
+    } finally {
+      _lastRouteVerifiedAt = DateTime.now();
+      _routeVerifyInFlight = null;
+      completer.complete();
+    }
+  }
+
   @override
   Future<DiagnosticsSnapshot> status() async {
     await _checkRemoteAccess();
@@ -128,8 +222,7 @@ class DesktopRoomRuntime implements RoomRuntime, RoomControlStatus {
         !validRoomIp(snapshot.virtualIp, plan.room.cidr)) {
       throw const RoomException('房间运行时身份或地址不匹配');
     }
-    final routes = await _api.verifyRoutes(plan.settings.diagnosticsUrl);
-    if (!routes.healthy) throw const RoomException('房间路由未通过校验');
+    await _verifyRoutesBestEffort(plan.settings.diagnosticsUrl);
     return snapshot;
   }
 
