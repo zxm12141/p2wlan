@@ -151,6 +151,34 @@ class DesktopRoomRuntime implements RoomRuntime, RoomControlStatus {
     };
     if (_routeVerificationLog.length >= 16) _routeVerificationLog.removeAt(0);
     _routeVerificationLog.add(entry);
+    _persistRouteVerification(entry);
+  }
+
+  /// Append one route-verification observation to the on-disk client log so a
+  /// field report can be reconstructed after the fact. A GUI build has no
+  /// console, so `stderr` alone would discard the diagnostic trail.
+  ///
+  /// The write is best-effort: a logging failure must never change the room
+  /// state machine.
+  void _persistRouteVerification(Map<String, Object?> entry) {
+    try {
+      final localAppData = Platform.environment['LOCALAPPDATA'];
+      if (localAppData == null || localAppData.isEmpty) return;
+      final directory = Directory(
+        '$localAppData\\p2wlan\\logs',
+      );
+      if (!directory.existsSync()) directory.createSync(recursive: true);
+      final parts = entry.entries
+          .map((e) => '${e.key}=${e.value}')
+          .join(' ');
+      File('${directory.path}\\p2wlan-client-route.log').writeAsStringSync(
+        '$parts\n',
+        mode: FileMode.append,
+        flush: true,
+      );
+    } catch (_) {
+      // Diagnostics must never break the room refresh path.
+    }
   }
 
   String _routeReasonCode(Object error) => switch (error) {
