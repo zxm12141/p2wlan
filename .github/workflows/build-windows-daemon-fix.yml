@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - fix/daemon-diagnostics-early-bind
+      - fix/windows-native-route
 
 permissions:
   contents: read
@@ -56,6 +57,9 @@ jobs:
       - name: Flutter analyze
         working-directory: apps/flutter_client
         run: flutter analyze
+      - name: Flutter tests (route verification contract)
+        working-directory: apps/flutter_client
+        run: flutter test test/desktop_room_runtime_test.dart
 
   windows:
     name: Windows x64 Release Bundle (fix)
@@ -95,6 +99,9 @@ jobs:
       - name: Build Windows daemon
         working-directory: .
         run: cargo build -p p2wlan-daemon --release
+      - name: Daemon route unit tests
+        working-directory: .
+        run: cargo test -p p2wlan-daemon --lib route::destination_prefix_tests
 
       - name: Build Windows release bundle
         working-directory: apps/flutter_client
