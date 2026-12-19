@@ -31,12 +31,17 @@ fn windows_get_route_aliases_native(destination_prefix: &str) -> crate::Result<V
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::NO_ERROR;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceLuidToNameW, FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2,
+        FreeMibTable, GetIfEntry2, GetIpForwardTable2, MIB_IF_ROW2, MIB_IPFORWARD_TABLE2,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
     let (network, prefix_len) = parse_destination_prefix(destination_prefix)?;
-    let target: u32 = network.into();
+    // IP Helper stores the IPv4 address in `SOCKADDR_IN.sin_addr.S_addr` in
+    // network byte order. Reading that field as a native u32 on little-endian
+    // Windows yields the bytes reversed, so build the comparison value from
+    // the address octets in little-endian order. Using `u32::from(network)`
+    // here would never match and would turn every healthy route into Missing.
+    let target: u32 = u32::from_le_bytes(network.octets());
 
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     let status = unsafe { GetIpForwardTable2(AF_INET, &mut table) };
@@ -67,16 +72,26 @@ fn windows_get_route_aliases_native(destination_prefix: &str) -> crate::Result<V
             {
                 continue;
             }
-            let mut name = [0u16; 256];
-            let result =
-                ConvertInterfaceLuidToNameW(&row.InterfaceLuid, name.as_mut_ptr(), name.len());
+            // `ConvertInterfaceLuidToNameW` returns the internal interface
+            // name (e.g. `iftype53_32769`), which does NOT match the alias
+            // reported by `Get-NetRoute` / expected by the TUN (`p2r<hash>`).
+            // Resolve the alias through `GetIfEntry2.Alias` using the row's
+            // interface index, which is the same value routing tools show.
+            let mut if_row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+            if_row.InterfaceIndex = row.InterfaceIndex;
+            let result = unsafe { GetIfEntry2(&mut if_row) };
             if result != NO_ERROR {
                 return Err(crate::DaemonError::Network(format!(
-                    "ConvertInterfaceLuidToNameW failed for {destination_prefix}: status={result}"
+                    "GetIfEntry2 failed for {destination_prefix} index {}: status={result}",
+                    row.InterfaceIndex
                 )));
             }
-            let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
-            aliases.push(String::from_utf16_lossy(&name[..len]));
+            let len = if_row
+                .Alias
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(if_row.Alias.len());
+            aliases.push(String::from_utf16_lossy(&if_row.Alias[..len]));
         }
     }
     Ok(aliases)

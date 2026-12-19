@@ -34,9 +34,11 @@ mod destination_prefix_tests {
 
     #[test]
     fn network_address_maps_to_ip_helper_u32() {
-        // IP Helper stores the IPv4 network address in host-order u32.
+        // IP Helper's S_addr is network-byte-order bytes read as a native
+        // u32, i.e. little-endian octets on Windows. Must not use u32::from.
         let (network, _) = parse_destination_prefix("10.21.1.0/24").unwrap();
-        assert_eq!(u32::from(network), 0x0a15_0100);
+        assert_eq!(u32::from_le_bytes(network.octets()), 0x0001_150a);
+        assert_ne!(u32::from(network), 0x0001_150a);
     }
 }
 
